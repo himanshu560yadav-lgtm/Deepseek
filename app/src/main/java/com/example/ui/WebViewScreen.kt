@@ -12,6 +12,8 @@ import android.webkit.CookieManager
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -65,7 +67,6 @@ fun WebViewScreen(
     onOpenSettings: () -> Unit,
     onNotifyMessage: (String) -> Unit,
 ) {
-    val context = LocalContext.current
     val latestPatchCode by rememberUpdatedState(savedPatchCode)
     val latestNotify by rememberUpdatedState(onNotifyMessage)
 
@@ -161,6 +162,7 @@ fun WebViewScreen(
                                 onNotify = { latestNotify(it) },
                             )
                         },
+                        onMainFrameError = { msg -> latestNotify(msg) },
                     )
                     loadUrl(DEEPSEEK_URL)
                     webViewRef = this
@@ -203,6 +205,7 @@ private fun configureWebView(
     onCanGoBackChanged: (Boolean) -> Unit,
     onShowFileChooser: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean,
     onDownload: (String, String, String, String) -> Unit,
+    onMainFrameError: (String) -> Unit,
 ) {
     val cookieManager = CookieManager.getInstance()
     cookieManager.setAcceptCookie(true)
@@ -236,6 +239,11 @@ private fun configureWebView(
     }
 
     webView.webViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+            val scheme = request?.url?.scheme?.lowercase()
+            return scheme != "https"
+        }
+
         override fun onPageFinished(view: WebView?, url: String?) {
             super.onPageFinished(view, url)
             CookieManager.getInstance().flush()
@@ -250,6 +258,18 @@ private fun configureWebView(
             if (!url.isNullOrBlank() && url != lastInjectedUrl) {
                 lastInjectedUrl = url
                 injectPatchIfPresent(view)
+            }
+        }
+
+        override fun onReceivedError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            error: WebResourceError?,
+        ) {
+            super.onReceivedError(view, request, error)
+            if (request?.isForMainFrame == true) {
+                val desc = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: "Failed to load page"
+                onMainFrameError("Page load error: $desc")
             }
         }
     }
