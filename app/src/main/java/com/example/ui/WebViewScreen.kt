@@ -5,15 +5,21 @@ import android.app.Activity
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -22,6 +28,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,19 +39,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -53,8 +62,8 @@ import com.example.webview.AndroidMcpBridge
 import kotlinx.coroutines.flow.SharedFlow
 
 private const val DEEPSEEK_URL = "https://chat.deepseek.com"
-private const val MOBILE_CHROME_USER_AGENT =
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+private const val CONSOLE_ERROR_THROTTLE_MS = 3_000L
+private val IN_WEBVIEW_SCHEMES = setOf("https", "http", "about", "blob", "data")
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -72,6 +81,7 @@ fun WebViewScreen(
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
+    var loadProgress by remember { mutableIntStateOf(0) }
     var pendingFileChooserCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
 
     val fileChooserLauncher = rememberLauncherForActivityResult(
@@ -139,6 +149,7 @@ fun WebViewScreen(
                         mcpBridge = mcpBridge,
                         getPatchCode = { latestPatchCode },
                         onCanGoBackChanged = { canGoBack = it },
+                        onProgressChanged = { loadProgress = it },
                         onShowFileChooser = { callback, params ->
                             pendingFileChooserCallback?.onReceiveValue(null)
                             pendingFileChooserCallback = callback
@@ -164,11 +175,22 @@ fun WebViewScreen(
                         },
                         onMainFrameError = { msg -> latestNotify(msg) },
                     )
-                    loadUrl(DEEPSEEK_URL)
+                    loadUrl(DEEPSEEK_URL, emptyMap())
                     webViewRef = this
                 }
             },
         )
+
+        if (loadProgress in 1..99) {
+            LinearProgressIndicator(
+                progress = { loadProgress / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .align(Alignment.TopCenter)
+                    .testTag("webview_loading_indicator"),
+            )
+        }
 
         Surface(
             modifier = Modifier
@@ -203,23 +225,33 @@ private fun configureWebView(
     mcpBridge: AndroidMcpBridge,
     getPatchCode: () -> String,
     onCanGoBackChanged: (Boolean) -> Unit,
+    onProgressChanged: (Int) -> Unit,
     onShowFileChooser: (ValueCallback<Array<Uri>>, WebChromeClient.FileChooserParams?) -> Boolean,
     onDownload: (String, String, String, String) -> Unit,
     onMainFrameError: (String) -> Unit,
 ) {
+    WebView.setWebContentsDebuggingEnabled(true)
+    webView.setBackgroundColor(Color.WHITE)
+
     val cookieManager = CookieManager.getInstance()
     cookieManager.setAcceptCookie(true)
     cookieManager.setAcceptThirdPartyCookies(webView, true)
 
     webView.settings.apply {
         javaScriptEnabled = true
+        javaScriptCanOpenWindowsAutomatically = true
+        setSupportMultipleWindows(false)
         domStorageEnabled = true
         databaseEnabled = true
+        cacheMode = WebSettings.LOAD_DEFAULT
+        loadsImagesAutomatically = true
         allowContentAccess = true
         allowFileAccess = true
         mediaPlaybackRequiresUserGesture = false
         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        userAgentString = MOBILE_CHROME_USER_AGENT
+        if (!userAgentString.contains("Mobile")) {
+            userAgentString = "$userAgentString Mobile"
+        }
         useWideViewPort = true
         loadWithOverviewMode = true
         setSupportZoom(true)
@@ -230,6 +262,7 @@ private fun configureWebView(
     webView.addJavascriptInterface(mcpBridge, AndroidMcpBridge.INTERFACE_NAME)
 
     var lastInjectedUrl: String? = null
+    var lastConsoleErrorAt = 0L
 
     fun injectPatchIfPresent(view: WebView?) {
         val patch = getPatchCode()
@@ -240,8 +273,22 @@ private fun configureWebView(
 
     webView.webViewClient = object : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-            val scheme = request?.url?.scheme?.lowercase()
-            return scheme != "https"
+            val uri = request?.url ?: return false
+            val scheme = uri.scheme?.lowercase()
+            if (scheme == null || scheme in IN_WEBVIEW_SCHEMES) {
+                return false
+            }
+            try {
+                val intent = if (scheme == "intent") {
+                    Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                } else {
+                    Intent(Intent.ACTION_VIEW, uri)
+                }
+                context.startActivity(intent)
+            } catch (_: Exception) {
+                // No handler available for external scheme
+            }
+            return true
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {
@@ -272,9 +319,51 @@ private fun configureWebView(
                 onMainFrameError("Page load error: $desc")
             }
         }
+
+        override fun onReceivedHttpError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            errorResponse: WebResourceResponse?,
+        ) {
+            super.onReceivedHttpError(view, request, errorResponse)
+            if (request?.isForMainFrame == true) {
+                val code = errorResponse?.statusCode ?: 0
+                val host = request.url?.host ?: request.url?.toString().orEmpty()
+                onMainFrameError("HTTP $code loading $host")
+            }
+        }
+
+        override fun onReceivedSslError(
+            view: WebView?,
+            handler: SslErrorHandler?,
+            error: SslError?,
+        ) {
+            handler?.cancel()
+            val host = error?.url?.let { Uri.parse(it).host ?: it } ?: DEEPSEEK_URL
+            onMainFrameError("SSL error (${error?.primaryError ?: -1}) loading $host")
+        }
     }
 
     webView.webChromeClient = object : WebChromeClient() {
+        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+            super.onProgressChanged(view, newProgress)
+            onProgressChanged(newProgress)
+        }
+
+        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+            if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastConsoleErrorAt >= CONSOLE_ERROR_THROTTLE_MS) {
+                    lastConsoleErrorAt = now
+                    val msg = consoleMessage.message().orEmpty().trim()
+                    if (msg.isNotEmpty()) {
+                        onMainFrameError("JS error: ${msg.take(120)}")
+                    }
+                }
+            }
+            return super.onConsoleMessage(consoleMessage)
+        }
+
         override fun onShowFileChooser(
             webView: WebView?,
             filePathCallback: ValueCallback<Array<Uri>>?,
