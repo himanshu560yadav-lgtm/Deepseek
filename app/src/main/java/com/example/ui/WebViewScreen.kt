@@ -11,6 +11,7 @@ import android.net.http.SslError
 import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
@@ -143,6 +144,10 @@ fun WebViewScreen(
                 .testTag("deepseek_webview"),
             factory = { ctx ->
                 WebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
                     configureWebView(
                         webView = this,
                         context = ctx,
