@@ -1,0 +1,6 @@
+{
+  "name": "DeepSeek MCP",
+  "description": "Android WebView wrapper for DeepSeek Chat with custom JavaScript patch injection and native Streamable HTTP MCP client.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
